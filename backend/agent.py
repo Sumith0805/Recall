@@ -156,9 +156,37 @@ def ensure_bank() -> None:
     _bank_ready = True
 
 
+_SECRET_PATTERNS = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "[private key]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[aws key]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[token]"),
+    (re.compile(r"\b(?:gsk|sk|ghp|gho|github_pat|xox[abpr])[-_][A-Za-z0-9_-]{10,}"), "[token]"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [token]"),
+    (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)(\s*[=:]\s*|\s+is\s+)([\"']?)[^\s\"',;]{4,}\3"), r"\1\2[hidden]"),
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+@"), r"\1[hidden]@"),
+    (re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b"), "[email]"),
+    (re.compile(r"\b(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)(?:\d{1,3}\.){3}\d{1,3}\b"), "[ip]"),
+]
+
+
+def scrub_secrets(text: str) -> str:
+    """Blank out passwords, keys, tokens, emails and IP addresses before anything
+    is saved to memory, so a pasted log or postmortem cannot leak them."""
+    text = str(text)
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
 def retain_documents(items: list[dict]) -> None:
     """Save items to memory. Every item has a fixed document_id, so saving the
-    same item again replaces it instead of creating a duplicate."""
+    same item again replaces it instead of creating a duplicate. Secrets are
+    scrubbed from the text first."""
+    for item in items:
+        item["content"] = scrub_secrets(item["content"])
+        meta = item.get("metadata") or {}
+        if meta.get("title"):
+            meta["title"] = scrub_secrets(meta["title"])
     ensure_bank()
     try:
         with hindsight_client() as hs:
@@ -450,6 +478,162 @@ def save_teaching(problem: str, worked: str, failed: str) -> str:
         "tags": ["teaching"],
     }])
     return memory_id
+
+
+def slack_message(diag: dict) -> str:
+    """A short Slack message for an alert: what it matches, the likely cause, the
+    first steps, and what not to try again."""
+    r = diag["result"]
+    used = [m for m in r.get("used_memories", []) if m.get("kind") == "incident"]
+    if r.get("relevant_memory_found") and used:
+        head = "*Echo has seen this before:* " + ", ".join(f"{m['memory_id']} ({m['date']})" for m in used[:3])
+    else:
+        head = "*Echo hasn't seen this exact problem before.* Best guess from general knowledge:"
+    lines = [head, f"*Likely cause:* {r.get('likely_cause', '')}"]
+    steps = r.get("fix_steps", [])[:3]
+    if steps:
+        lines.append("*Try:*")
+        lines += [f"{i}. {s['step']}" for i, s in enumerate(steps, 1)]
+    failed = r.get("failed_before", [])[:3]
+    if failed:
+        lines.append("*Don't repeat (failed before):*")
+        lines += [f"• {f['attempt']} ({f['memory_id']})" for f in failed]
+    lines.append(f"_Confidence: {r.get('confidence', 'low')}. Suggestions, not guarantees._")
+    return "\n".join(lines)
+
+
+def post_to_slack(text: str) -> bool:
+    """Send a message to the Slack incoming webhook in SLACK_WEBHOOK_URL.
+    Returns False when no webhook is configured. The URL is a secret: never logged."""
+    import urllib.request
+
+    url = get_setting("SLACK_WEBHOOK_URL")
+    if not url:
+        return False
+    if not url.startswith("https://hooks.slack.com/"):
+        raise UserFacingError("SLACK_WEBHOOK_URL must be a Slack incoming-webhook URL.", 500)
+    req = urllib.request.Request(url, data=json.dumps({"text": text}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status == 200
+    except Exception:
+        raise UserFacingError("Could not post to Slack. Check SLACK_WEBHOOK_URL.", 502)
+
+
+BACKUP_FORMAT = "recall-backup/1"
+
+
+def export_backup() -> dict:
+    """Every memory in the bank as plain JSON (text, date, details), for safe keeping."""
+    import io
+    import zipfile
+
+    ensure_bank()
+    try:
+        with hindsight_client() as hs:
+            archive = hs.export_documents(bank_id=BANK_ID, timeout=120)
+    except Exception as exc:
+        raise friendly_error(exc, "Hindsight")
+    memories = []
+    with zipfile.ZipFile(io.BytesIO(archive)) as z:
+        for name in sorted(z.namelist()):
+            if not (name.startswith("documents/") and name.endswith(".json")):
+                continue
+            doc = json.loads(z.read(name))
+            params = doc.get("retain_params") or {}
+            memories.append({
+                "document_id": doc.get("id"),
+                "content": doc.get("original_text") or "",
+                "context": params.get("context") or "",
+                "timestamp": params.get("event_date") or doc.get("created_at"),
+                "metadata": params.get("metadata") or {},
+                "tags": doc.get("tags") or [],
+            })
+    return {"format": BACKUP_FORMAT, "bank": BANK_ID, "exported_at": datetime.now(timezone.utc).isoformat(), "memories": memories}
+
+
+def restore_backup(backup: dict) -> int:
+    """Save every memory from a backup file. Memories keep their ids, so restoring
+    twice (or over a bank that still has them) replaces instead of duplicating."""
+    if not isinstance(backup, dict) or backup.get("format") != BACKUP_FORMAT:
+        raise UserFacingError("That is not a Recall backup file.", 400)
+    items = []
+    for m in (backup.get("memories") or [])[:1000]:
+        if not isinstance(m, dict) or not str(m.get("content") or "").strip() or not m.get("document_id"):
+            continue
+        meta = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
+        items.append({
+            "content": str(m["content"])[:20000],
+            "context": str(m.get("context") or "restored from backup")[:200],
+            "timestamp": m.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+            "document_id": str(m["document_id"])[:120],
+            "metadata": {k: str(v)[:300] for k, v in meta.items()},
+            "tags": [str(t)[:40] for t in (m.get("tags") or [])][:10],
+        })
+    if not items:
+        raise UserFacingError("The backup file has no memories in it.", 400)
+    for i in range(0, len(items), 50):
+        retain_documents(items[i : i + 50])
+    return len(items)
+
+
+IMPORT_PROMPT = """You turn an incident postmortem, Slack thread or notes into one
+structured incident record. Use only what the text says; never invent facts.
+Reply with JSON only:
+{"title": "short title", "service": "service name or unknown",
+ "date": "YYYY-MM-DD if stated, else empty",
+ "error": "the error message or symptom", "cause": "root cause or unknown",
+ "fix": "what fixed it or unknown", "failed_attempts": ["fix that was tried and failed"]}
+If the text is not about a software incident, reply {"error": ""}."""
+
+
+def import_postmortem(text: str) -> dict:
+    """Read a postmortem (or Slack thread, or notes), pull out the incident with
+    the LLM, and save it to memory as a past incident. Returns the saved record."""
+    import groq
+
+    clean = scrub_secrets(text.strip())[:12000]
+    client = groq.Groq(api_key=get_setting("GROQ_API_KEY"), timeout=60.0, max_retries=1)
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "system", "content": IMPORT_PROMPT}, {"role": "user", "content": _fence(clean, "document")}],
+            temperature=0,
+            max_completion_tokens=1500,
+            reasoning_effort="low",
+            response_format={"type": "json_object"},
+        )
+    except Exception as exc:
+        raise friendly_error(exc, "Groq")
+    raw = _parse_json(resp.choices[0].message.content or "{}")
+    field = lambda k, n=600: str(raw.get(k) or "").strip()[:n]
+    if not field("error"):
+        raise UserFacingError("I couldn't find an incident in that text. Paste a postmortem, a Slack thread or incident notes.", 422)
+    day = field("date", 10)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        day = date.today().isoformat()
+    failed = [str(f).strip()[:300] for f in (raw.get("failed_attempts") or []) if str(f).strip()][:8]
+    digest = short_hash(field("title"), field("error"), field("fix"))
+    memory_id = f"PM-{digest[:5].upper()}"
+    rec = {
+        "id": memory_id, "date": day, "service": field("service", 80) or "unknown",
+        "title": field("title", 120) or field("error", 80), "error": field("error"),
+        "cause": field("cause") or "unknown", "fix": field("fix") or "unknown", "failed_attempts": failed,
+    }
+    failed_txt = "\n".join(f"- {f}" for f in failed) or "- none recorded"
+    retain_documents([{
+        "content": (
+            f"Past incident {memory_id} on {day} in service {rec['service']}: {rec['title']}.\n"
+            f"Error message: {rec['error']}\nRoot cause: {rec['cause']}\nFix that worked: {rec['fix']}\n"
+            f"Fixes that were tried and FAILED:\n{failed_txt}"
+        ),
+        "context": f"imported postmortem {memory_id}",
+        "timestamp": f"{day}T09:00:00+00:00",
+        "document_id": f"postmortem-{digest}",
+        "metadata": {"memory_id": memory_id, "kind": "incident", "date": day, "service": rec["service"], "title": rec["title"]},
+        "tags": ["incident", "imported"],
+    }])
+    return rec
 
 
 # ---------------------------------------------------------------------------

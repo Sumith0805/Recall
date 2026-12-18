@@ -10,11 +10,14 @@
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/outfit": "^5.3.1",
+    "@fontsource/caveat": "^5.3.1",
     "@fontsource/geist-mono": "^5.3.1",
     "@fontsource/instrument-serif": "^5.3.1",
     "lucide-react": "^1.94.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^5.0.0",

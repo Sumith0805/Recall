@@ -20,3 +20,15 @@ node_modules/
 .venv/
 venv/
 __pycache__/
+.vercel
+.env*
+
+# Local 3D test pages and screenshots
+frontend/dev/
+
+# Live alerts inbox (local data)
+alerts.json
+
+# Local screenshots and videos from browser tests
+shots/
+vid/
